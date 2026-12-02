@@ -69,8 +69,8 @@ CLUSTER_PERF = (4, 5, 6)
 CLUSTER_PRIME = (7,)
 CLUSTER_FAST = CLUSTER_PERF + CLUSTER_PRIME
 
-_THERMAL_ZONES: list[str] = []   # cached matching thermal zone paths (discovered once at connect)
-_IN_FLIGHT: bool = False         # non-overlapping poll guard
+_THERMAL_CACHE: dict[str, list[str]] = {}   # serial -> cached matching thermal zone paths
+_SAMPLE_LOCK: threading.Lock = threading.Lock()   # non-overlapping poll guard
 
 REMOTE_TEMPLATE = r'''
 P=$(pidof %s 2>/dev/null | awk '{print $1}')
@@ -106,11 +106,15 @@ fi
 '''
 
 
-def _discover_thermal_zones() -> list[str]:
+def _discover_thermal_zones(serial: str | None = None) -> list[str]:
     """Cache the matching thermal zone paths once at connect instead of scanning all zones every tick."""
     zones: list[str] = []
     try:
-        res = _adb_run(["shell", "for z in /sys/class/thermal/thermal_zone*; do read t < \"$z/type\" 2>/dev/null; case \"$t\" in nsp*|gpuss*|cpu-*|battery|ddr) echo \"$z\";; esac; done"], timeout=8.0)
+        res = _adb_run(
+            ["shell", "for z in /sys/class/thermal/thermal_zone*; do read t < \"$z/type\" 2>/dev/null; case \"$t\" in nsp*|gpuss*|cpu-*|battery|ddr) echo \"$z\";; esac; done"],
+            timeout=8.0,
+            serial=serial,
+        )
     except Exception:
         return zones
     for line in (res.stdout or "").splitlines():
@@ -140,10 +144,13 @@ def _safe_float(val: str, default: float = 0.0) -> float:
         return default
 
 
-def _adb_run(args: list[str], timeout: float = 6.0) -> subprocess.CompletedProcess[str]:
+def _adb_run(
+    args: list[str], timeout: float = 6.0, serial: str | None = None
+) -> subprocess.CompletedProcess[str]:
     adb_cmd = ["adb"]
-    if S:
-        adb_cmd += ["-s", S]
+    target = serial or S
+    if target:
+        adb_cmd += ["-s", target]
     adb_cmd += args
     return subprocess.run(
         adb_cmd,
@@ -173,17 +180,34 @@ def sample() -> dict[str, Any]:
 
     Runs at most one adb shell poll at a time (non-overlapping guard) so polls
     never stack up on a slow device. Thermal zone paths are discovered once and
-    cached instead of scanning all ~100+ /sys/class/thermal/thermal_zone* every tick.
+    cached per device serial instead of scanning all ~100+
+    /sys/class/thermal/thermal_zone* every tick.
+
+    Returns a dict that always contains ``"poll_ms"`` (exact round-trip latency
+    in ms) and ``"gpu_available"`` (True only when kgsl gpubusy returned valid
+    numbers). If another poll is in flight, ``"skipped"`` is True.
     """
-    global _IN_FLIGHT
-    if _IN_FLIGHT:
-        d: dict[str, Any] = {
-            "t": time.time(), "pid": None, "stat": {}, "F": {}, "T": {},
-            "G": (0, 0), "mem": {}, "vm": {}, "irq": 0, "proc": {}, "thr": {},
-            "online": True, "error": None,
+    global _SAMPLE_LOCK
+    if not _SAMPLE_LOCK.acquire(blocking=False):
+        return {
+            "t": time.time(),
+            "pid": None,
+            "stat": {},
+            "F": {},
+            "T": {},
+            "G": (0, 0),
+            "mem": {},
+            "vm": {},
+            "irq": 0,
+            "proc": {},
+            "thr": {},
+            "online": True,
+            "error": None,
+            "gpu_available": False,
+            "poll_ms": 0,
+            "skipped": True,
         }
-        return d
-    _IN_FLIGHT = True
+
     d: dict[str, Any] = {
         "t": time.time(),
         "pid": None,
@@ -198,41 +222,97 @@ def sample() -> dict[str, Any]:
         "thr": {},
         "online": True,
         "error": None,
+        "gpu_available": False,
+        "poll_ms": 0,
+        "skipped": False,
     }
     try:
-        global _THERMAL_ZONES
-        if not _THERMAL_ZONES:
-            _THERMAL_ZONES = _discover_thermal_zones()
-        remote = _build_remote(S, _THERMAL_ZONES)
-        res = _adb_run(["shell", remote], timeout=8.0)
-    except subprocess.TimeoutExpired:
-        _IN_FLIGHT = False
-        d["online"] = False
-        d["error"] = "adb shell timeout"
-        return d
-    except OSError as exc:
-        _IN_FLIGHT = False
-        d["online"] = False
-        d["error"] = f"adb error: {exc}"
-        return d
+        t0 = time.perf_counter()
+        try:
+            res = _adb_run(["get-state"], timeout=3.0)
+        except subprocess.TimeoutExpired:
+            d["online"] = False
+            d["error"] = "adb get-state timeout"
+            d["poll_ms"] = round((time.perf_counter() - t0) * 1000)
+            return d
+        except OSError as exc:
+            d["online"] = False
+            d["error"] = f"adb binary error: {exc}"
+            d["poll_ms"] = round((time.perf_counter() - t0) * 1000)
+            return d
+
+        state = (res.stdout or "").strip()
+        serr = (res.stderr or "").strip()
+        if res.returncode != 0 or state != "device":
+            if "more than one device" in serr.lower():
+                d["error"] = "Multiple ADB devices connected — pass --serial or set ANDROID_SERIAL"
+            elif "no devices/emulators" in serr.lower():
+                d["error"] = "No ADB device connected"
+            else:
+                d["error"] = serr or state or "device offline"
+            d["online"] = False
+            d["poll_ms"] = round((time.perf_counter() - t0) * 1000)
+            # forget stale thermal zones for this serial so reconnect re-discovers
+            _THERMAL_CACHE.pop(S, None)
+            return d
+
+        # Discover / reuse thermal zones keyed by active serial
+        try:
+            zones = _THERMAL_CACHE.get(S)
+            if zones is None:
+                zones = _discover_thermal_zones(S)
+                _THERMAL_CACHE[S] = zones
+        except Exception:
+            zones = []
+            _THERMAL_CACHE.pop(S, None)
+
+        remote = _build_remote(S, zones)
+        try:
+            res = _adb_run(["shell", remote], timeout=8.0)
+        except subprocess.TimeoutExpired:
+            d["online"] = False
+            d["error"] = "adb shell timeout"
+            d["poll_ms"] = round((time.perf_counter() - t0) * 1000)
+            _THERMAL_CACHE.pop(S, None)
+            return d
+        except OSError as exc:
+            d["online"] = False
+            d["error"] = f"adb error: {exc}"
+            d["poll_ms"] = round((time.perf_counter() - t0) * 1000)
+            _THERMAL_CACHE.pop(S, None)
+            return d
+        d["poll_ms"] = round((time.perf_counter() - t0) * 1000)
     finally:
-        _IN_FLIGHT = False
+        _SAMPLE_LOCK.release()
 
     out = res.stdout or ""
     err = (res.stderr or "").strip()
+
     if res.returncode != 0 and not out.strip():
         d["online"] = False
         d["error"] = err or f"adb exit {res.returncode}"
+        if "more than one device" in err.lower():
+            d["error"] = "Multiple ADB devices connected — pass --serial or set ANDROID_SERIAL"
+        elif "no devices/emulators" in err.lower():
+            d["error"] = "No ADB device connected"
+        _THERMAL_CACHE.pop(S, None)
         return d
     if "no devices/emulators found" in err.lower() or "device offline" in err.lower() or "device not found" in err.lower():
         d["online"] = False
         d["error"] = err or "device offline"
+        if "more than one device" in err.lower():
+            d["error"] = "Multiple ADB devices connected — pass --serial or set ANDROID_SERIAL"
+        elif "no devices/emulators" in err.lower():
+            d["error"] = "No ADB device connected"
+        _THERMAL_CACHE.pop(S, None)
         return d
     if not out.strip():
         d["online"] = False
         d["error"] = "empty adb output"
+        _THERMAL_CACHE.pop(S, None)
         return d
 
+    gpu_valid = False
     for line in out.splitlines():
         line = line.strip()
         if not line:
@@ -252,7 +332,10 @@ def sample() -> dict[str, Any]:
                     idle = v[3] + v[4]
                     d["stat"][k] = (tot, idle)
             elif k == "G" and len(p) >= 3:
-                d["G"] = (_safe_int(p[1]), _safe_int(p[2]))
+                busy = _safe_int(p[1])
+                total = _safe_int(p[2])
+                d["G"] = (busy, total)
+                gpu_valid = busy >= 0 and total > 0
             elif k == "F" and len(p) >= 4 and p[1].startswith("cpu") and p[1][3:].isdigit():
                 cur_mhz = _safe_int(p[2]) // 1000
                 max_mhz = max(1, _safe_int(p[3]) // 1000)
@@ -272,11 +355,13 @@ def sample() -> dict[str, Any]:
             elif k == "S" and len(p) >= 3:
                 d["proc"][p[1][:-1]] = _safe_int(p[2]) // 1024
             elif k == "K":
+                # thread/*/stat line: comm may contain spaces/parens, so split from both ends
                 r = line[2:]
                 lpar = r.find("(")
                 rpar = r.rfind(")")
                 if lpar != -1 and rpar > lpar:
-                    tid = r[:lpar].strip().split()[0]
+                    head = r[:lpar].strip()
+                    tid = head.split()[0] if head else ""
                     name = r[lpar + 1 : rpar]
                     f = r[rpar + 2 :].split()
                     if len(f) > 36:
@@ -286,6 +371,8 @@ def sample() -> dict[str, Any]:
         except Exception:
             continue
 
+    d["gpu_available"] = gpu_valid
+    d["online"] = True
     return d
 
 
